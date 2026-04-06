@@ -1,0 +1,170 @@
+===========================================================================
+         Simplified FTP Protocol Design — CPSC 471 PA1
+===========================================================================
+
+1. OVERVIEW
+-----------
+This protocol implements a simplified FTP service using two TCP connections:
+
+  Control connection:  Persistent for the entire session.
+                       Carries commands (client -> server) and
+                       status responses (server -> client).
+
+  Data connection:     Ephemeral, created and torn down per transfer
+                       (ls, get, put).  The CLIENT listens on an
+                       ephemeral port and the SERVER connects to it
+                       (FTP "active" style).
+
+
+2. CONTROL CHANNEL FORMAT
+--------------------------
+All control messages are UTF-8 encoded, newline-terminated ('\n') ASCII
+text lines.
+
+  Client -> Server commands
+  -------------------------
+  PORT <host> <port>        Tell the server which IP and port the client
+                            is listening on for the next data connection.
+
+  GET <filename>            Request to download <filename> from the server.
+
+  PUT <filename>            Request to upload <filename> to the server.
+
+  LS                        Request a directory listing of the server's
+                            working directory.
+
+  QUIT                      End the FTP session.
+
+  Server -> Client responses
+  --------------------------
+  200 PORT command successful.              PORT accepted.
+  150 Opening data connection.              Data transfer about to begin.
+  221 Goodbye.                              Session ending normally.
+  226 Transfer complete.                    Data transfer finished.
+  425 Cannot open data connection.          Server failed to connect to
+                                            client's data port.
+  452 Error writing file.                   Server-side I/O error on PUT.
+  501 Syntax error.                         Malformed command.
+  502 Command not implemented.              Unrecognized command.
+  503 Send PORT first.                      No PORT issued before a
+                                            data-transfer command.
+  550 <filename>: File not found.           File does not exist on server
+                                            (GET only).
+
+
+3. DATA CHANNEL FRAMING
+------------------------
+Every data transfer (GET, PUT, LS) uses the same framing on the data
+connection:
+
+    +---------------------+-----------------------------+
+    | 8 bytes             | N bytes                     |
+    | big-endian uint64 N | payload (file or listing)   |
+    +---------------------+-----------------------------+
+
+  - The sender first writes N as an unsigned 64-bit big-endian integer
+    (Python: struct.pack('!Q', N)).
+  - The sender then writes exactly N bytes of payload.
+  - The receiver reads 8 bytes, unpacks N, then reads exactly N bytes.
+
+
+4. COMMAND SEQUENCES
+---------------------
+
+4a. GET (download from server)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  Client                               Server
+    |                                      |
+    |-- PORT host port ----------------->  |
+    |                                      | (save host, port)
+    |<------------- 200 PORT OK ---------- |
+    |                                      |
+    |-- GET filename -------------------> |
+    |                                      | (check file exists)
+    |                                      |   if missing:
+    |<------------- 550 File not found --- |   done.
+    |                                      |   if exists:
+    |                                      |   connect to host:port (data)
+    |<------------- 150 Opening data ----- |
+    |                                      |
+    |   (accept data connection)           |
+    |<===== [8-byte size][file bytes] ==== | (data channel)
+    |                                      | (close data socket)
+    |<------------- 226 Transfer done ---- |
+    |                                      |
+    |   (close listener, write file)       |
+
+4b. PUT (upload to server)
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+  Client                               Server
+    |                                      |
+    | (verify local file exists)           |
+    |-- PORT host port ----------------->  |
+    |<------------- 200 PORT OK ---------- |
+    |                                      |
+    |-- PUT filename -------------------> |
+    |                                      | connect to host:port (data)
+    |<------------- 150 Opening data ----- |
+    |                                      |
+    |   (accept data connection)           |
+    |===== [8-byte size][file bytes] ====> | (data channel)
+    |   (close data socket)                |
+    |                                      | (receive, write file)
+    |<------------- 226 Transfer done ---- |
+    |                                      |
+
+4c. LS (directory listing)
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+  Client                               Server
+    |                                      |
+    |-- PORT host port ----------------->  |
+    |<------------- 200 PORT OK ---------- |
+    |                                      |
+    |-- LS -----------------------------> |
+    |                                      | connect to host:port (data)
+    |<------------- 150 Opening data ----- |
+    |                                      |
+    |   (accept data connection)           |
+    |<===== [8-byte size][listing] ======= | (data channel)
+    |                                      | (close data socket)
+    |<------------- 226 Transfer done ---- |
+    |                                      |
+
+4d. QUIT
+~~~~~~~~
+  Client                               Server
+    |                                      |
+    |-- QUIT ---------------------------> |
+    |<------------- 221 Goodbye ---------- |
+    |   (close control socket)             | (close control socket)
+
+
+5. ERROR HANDLING
+-----------------
+  - If the server cannot connect to the client's data port, it sends
+    425 on the control channel and the client aborts the transfer.
+
+  - If the file requested via GET does not exist, the server sends 550
+    and no data connection is opened.
+
+  - The client checks that a local file exists before sending PUT;
+    if it doesn't, the error is reported locally and no command is sent.
+
+  - Partial send/recv is handled by looping send() and recv() calls
+    until all bytes have been transferred (see netutil.py helpers).
+
+  - A PORT command must precede every data-transfer command (GET, PUT,
+    LS).  The stored port is cleared after each transfer so that a
+    fresh PORT is required for the next one.
+
+
+6. AVOIDING TCP BUFFER OVERFLOW
+-------------------------------
+  - File data is read/written in 65536-byte (64 KB) chunks, keeping
+    memory usage bounded regardless of file size.
+
+  - send_all() loops until every byte has been accepted by the OS
+    send buffer.
+
+  - recv_exact() loops until exactly the requested number of bytes
+    have arrived, preventing under-reads.
